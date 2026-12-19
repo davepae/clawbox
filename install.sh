@@ -13733,7 +13733,26 @@ step_jtop_install() {
     return
   fi
   # Intentionally unpinned: jetson-stats version must match the JetPack release
-  pip3 install jetson-stats
+  # (7.3.0 knows L4T 39.2.x = JetPack 7.2.x).
+  #
+  # JetPack 7 (Ubuntu 24.04) marks the system Python externally managed
+  # (PEP 668), so the plain `pip3 install` below exits 1 there and, under
+  # `set -e`, ended the whole install at this step. jtop runs as a root
+  # service (jtop.service) out of the system site-packages, so it cannot move
+  # into a pipx venv like the clawbox user's tools; jetson-stats' own README
+  # gives `sudo pip3 install --break-system-packages -U jetson-stats` for
+  # Ubuntu 24.04, and that is used ONLY where the EXTERNALLY-MANAGED marker
+  # exists. JetPack 6.2 keeps the plain install. jtop is a monitoring tool and
+  # nothing else in the install depends on it, so a failure is a warning.
+  local pep668_flag=""
+  if python3 -c 'import sys, sysconfig, os; sys.exit(0 if os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED")) else 1)' 2>/dev/null; then
+    pep668_flag="--break-system-packages"
+    echo "  System Python is externally managed (PEP 668, JetPack 7 / Ubuntu 24.04): installing jetson-stats as its README says for 24.04"
+  fi
+  if ! pip3 install $pep668_flag -U jetson-stats; then
+    echo "  Warning: jtop (jetson-stats) did not install (non-fatal; only the jtop monitor is missing)" >&2
+    return 0
+  fi
   echo "  jtop installed"
 }
 
@@ -15217,6 +15236,22 @@ step_chromium_install() {
 
     # Clean up any leftover Debian repo config from earlier install attempts
     rm -f /etc/apt/sources.list.d/debian-chromium.list /etc/apt/preferences.d/debian-chromium /usr/share/keyrings/debian-bookworm.gpg
+
+    # A JetPack image without snapd (not checked on every JetPack 7 image)
+    # has no `snap` command at all, and `snap install` below then ended the
+    # install under `set -e`. Ubuntu ships Chromium only as a snap on arm64,
+    # so install snapd first rather than skip the browser.
+    if ! command -v snap >/dev/null 2>&1; then
+      echo "  snapd is not installed: installing it for Chromium"
+      wait_for_apt
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq snapd
+      systemctl enable --now snapd.socket snapd 2>/dev/null || true
+      retries=0
+      while ! snap version &>/dev/null && [ "$retries" -lt 60 ]; do
+        sleep 1
+        retries=$((retries + 1))
+      done
+    fi
 
     snap install chromium
     echo "  Chromium installed (snap)"
@@ -17624,6 +17659,28 @@ step_validate_services() {
   return 1
 }
 
+# Say which Jetson platform this is before anything changes. JetPack 6.2
+# (L4T R36, Ubuntu 22.04) is what ClawBox ships on; JetPack 7.2.x (L4T R39,
+# Ubuntu 24.04, CUDA 13) installs with the PEP 668 / polkit / snapd fixes but is
+# not validated by ID Robots, and on-device voice (Kokoro, faster-whisper) is
+# built for Python 3.10 / JetPack 6 only. Informational: it never stops the run.
+report_jetson_platform() {
+  local rel="" l4t="" os=""
+  [ -f /etc/nv_tegra_release ] || return 0
+  rel="$(head -n 1 /etc/nv_tegra_release 2>/dev/null || true)"
+  l4t="$(printf '%s' "$rel" | sed -n 's/^# R\([0-9]\+\) (release), REVISION: \([0-9.]\+\).*/\1.\2/p')"
+  os="$(. /etc/os-release 2>/dev/null && printf '%s' "${VERSION_ID:-?}")"
+  echo "  Jetson Linux ${l4t:-unknown} on Ubuntu ${os:-?}${rel:+ ($rel)}"
+  case "$l4t" in
+    36.*) ;;
+    39.*)
+      echo "  NOTE: JetPack 7.2.x is not a platform ID Robots supports yet (README: JetPack 6.2)."
+      echo "        Local voice (Kokoro / faster-whisper) is JetPack 6 only; use cloud voice."
+      ;;
+    *) echo "  NOTE: untested Jetson Linux release; ClawBox ships on JetPack 6.2 (L4T R36)." ;;
+  esac
+}
+
 # ── Single-step mode (used by clawbox-root-update@.service) ──────────────────
 
 # Steps available for --step dispatch (must have a corresponding step_NAME function)
@@ -17775,6 +17832,8 @@ echo "=== ClawBox Installer ==="
 # host with "no verdict" rather than with the last run's "ok".
 invalidate_provision_status || true
 
+log "Checking the Jetson platform..."
+report_jetson_platform
 log "Ensuring clawbox user exists..."
 step_ensure_user
 
