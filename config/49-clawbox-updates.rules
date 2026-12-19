@@ -8,3 +8,23 @@ polkit.addRule(function(action, subject) {
         }
     }
 });
+
+// The NetworkManager grant of 49-clawbox-updates.pkla, for polkit >= 0.106.
+// Ubuntu 24.04 (JetPack 7) ships polkitd 124, which reads only rules.d: the
+// .pkla backend is the separate polkitd-pkla package, which polkitd merely
+// suggests, so without this rule the clawbox user lost Wi-Fi scan, the setup
+// hotspot and network changes there. polkit 0.105 (JetPack 6.2) ignores this
+// file and keeps using the .pkla. Keep the two action lists identical.
+polkit.addRule(function(action, subject) {
+    var nm = [
+        "org.freedesktop.NetworkManager.wifi.scan",
+        "org.freedesktop.NetworkManager.network-control",
+        "org.freedesktop.NetworkManager.settings.modify.system",
+        "org.freedesktop.NetworkManager.wifi.share.open",
+        "org.freedesktop.NetworkManager.wifi.share.protected",
+        "org.freedesktop.NetworkManager.enable-disable-wifi"
+    ];
+    if (subject.user === "clawbox" && nm.indexOf(action.id) >= 0) {
+        return polkit.Result.YES;
+    }
+});
