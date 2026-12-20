@@ -198,6 +198,13 @@ ufw_rules_loadable() {
 readonly FB_DIR="/etc/clawbox/firewall"
 readonly FB_UNIT="/etc/systemd/system/clawbox-firewall.service"
 readonly FB_CHAIN="CLAWBOX-IN"
+# Unlike the ufw path (see V6_SOURCE_SCOPED above), the fallback scopes the
+# service ports on IPv6 too: link-local, ULA and Tailscale's ULA prefix (the last
+# is inside fc00::/7 and listed for the reader). TRADE-OFF, owner's decision: on
+# a dual-stack LAN whose clients reach the box over its GLOBAL (ISP-prefix)
+# address — the AAAA avahi publishes for clawbox.local — SSH and the web UI are
+# refused over v6 and clients fall back to v4 or the ULA/link-local address.
+readonly PRIVATE_V6_FALLBACK="fe80::/10 fc00::/7 fd7a:115c:a1e0::/48"
 
 render_fallback_rules() {
   local fam="$1" net ports="${LAN_TCP_PORTS// /,}"
@@ -223,7 +230,9 @@ render_fallback_rules() {
   else
     r "-p icmpv6 -j ACCEPT"                               # ND/RA need all of it
     r "-p udp --sport 547 --dport 546 -j ACCEPT"          # DHCPv6 client replies
-    r "-p tcp -m multiport --dports $ports -j ACCEPT"     # v6 is not source-scoped
+    for net in $PRIVATE_V6_FALLBACK; do                    # v6 IS source-scoped here
+      r "-s $net -p tcp -m multiport --dports $ports -j ACCEPT"
+    done
   fi
   r "-j DROP"
   printf 'COMMIT\n'
