@@ -396,6 +396,49 @@ disable_unused_rpcbind() {
   log "rpcbind disabled and masked (no NFS/NIS package present)"
 }
 
+# The JetPack rootfs ships three network daemons enabled that ClawBox never uses
+# and that cannot start here, so every boot ends `degraded` with three failed
+# units (found on a Jetson Orin, JetPack 7.2):
+#   dnsmasq.service        binds the wildcard :53, which systemd-resolved
+#                          (127.0.0.53) and the hotspot's own dnsmasq
+#                          (10.42.0.1) already hold. The hotspot is NetworkManager's
+#                          private dnsmasq, not this service; it needs only the
+#                          dnsmasq-base binary. Masked, not just disabled: if it ever
+#                          did win the race it would take the AP's DNS down.
+#   isc-dhcp-server{,6}    INTERFACESv4/v6="" and a stock dhcpd.conf with no subnet,
+#                          so dhcpd exits 1. NVIDIA's USB device mode starts
+#                          /usr/sbin/dhcpd itself with its own config, so the PACKAGE
+#                          stays; only the two units are turned off.
+# A unit that is RUNNING is somebody's real service and is left alone, and the isc
+# units are left alone when the owner has named interfaces for them.
+isc_interfaces_empty() {
+  local value
+  value="$(sed -n "s/^[[:space:]]*$1=[\"']\{0,1\}\([^\"']*\)[\"']\{0,1\}.*/\1/p" /etc/default/isc-dhcp-server 2>/dev/null | tail -n1)"
+  [ -z "${value//[[:space:]]/}" ]
+}
+
+disable_unused_network_daemons() {
+  local unit
+  if systemctl list-unit-files dnsmasq.service >/dev/null 2>&1 \
+     && ! systemctl is-active --quiet dnsmasq.service; then
+    systemctl disable --now dnsmasq.service >/dev/null 2>&1 || true
+    systemctl mask dnsmasq.service >/dev/null 2>&1 || true
+    systemctl reset-failed dnsmasq.service >/dev/null 2>&1 || true
+    log "dnsmasq.service masked (the hotspot runs NetworkManager's own dnsmasq)"
+  fi
+  for unit in isc-dhcp-server.service:INTERFACESv4 isc-dhcp-server6.service:INTERFACESv6; do
+    systemctl list-unit-files "${unit%%:*}" >/dev/null 2>&1 || continue
+    systemctl is-active --quiet "${unit%%:*}" && continue
+    if ! isc_interfaces_empty "${unit##*:}"; then
+      log "${unit%%:*} left alone — ${unit##*:} names interfaces"
+      continue
+    fi
+    systemctl disable --now "${unit%%:*}" >/dev/null 2>&1 || true
+    systemctl reset-failed "${unit%%:*}" >/dev/null 2>&1 || true
+    log "${unit%%:*} disabled (no interfaces configured; package kept for NVIDIA USB device mode)"
+  done
+}
+
 main() {
   require_root
 
@@ -420,6 +463,7 @@ main() {
     # ufw stays disabled (its enable would leave INPUT at DROP); see above.
     apply_iptables_fallback || return 1
     disable_unused_rpcbind
+    disable_unused_network_daemons
     return 0
   fi
 
@@ -429,6 +473,7 @@ main() {
   drop_superseded_rules
 
   disable_unused_rpcbind
+  disable_unused_network_daemons
 
   # Say what is true, not what was attempted. Parsing ufw's own status is the
   # only way to know, and it has to be done under LC_ALL=C: the "Status: active"
