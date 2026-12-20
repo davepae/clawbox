@@ -14,16 +14,20 @@ board or in the install logs), **read** (from source or config, not run), or
 | Item | Value |
 |---|---|
 | Board | NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super (`/proc/device-tree/model`) |
-| JetPack | `nvidia-jetpack 7.2.2-b56` (dpkg) |
+| JetPack | `nvidia-jetpack 7.2.2-b56` (dpkg, observed); NVIDIA pairs Jetson Linux 39.2.2 with JetPack 7.2.2 (section 7) |
 | Jetson Linux | R39, REVISION 2.2 (`/etc/nv_tegra_release`; `nvidia-l4t-core 39.2.2-20261112230500`) |
 | OS | Ubuntu 24.04.5 LTS |
 | Kernel | `6.8.12-1029-tegra` |
-| CUDA | 13.2 (nvcc 13.2.86) |
+| CUDA | 13.2: `cuda-toolkit-13-2 13.2.2-1`, nvcc 13.2.86 (dpkg). NVIDIA lists CUDA 13.2.2 for JetPack 7.2.2 (section 7) |
 | iptables / nftables / ufw | 1.8.10 (nf_tables backend) / 1.0.9 / 0.36.2 |
 | polkit | `polkitd 124-2ubuntu1.24.04.4` |
 
-Note: the brief for this write-up said "JetPack 7.2.1"; the board reports
-**7.2.2**. 7.2.1 was not tested.
+**Correction to the brief for this write-up.** It said "JetPack 7.2.1 / L4T R39.2.2".
+NVIDIA's pairing is 39.2.1 with 7.2.1 and 39.2.2 with 7.2.2, and the board reports
+**7.2.2 / R39.2.2** — so that combination is contradicted (section 7). NVIDIA's
+7.2.2 page also says to *install the 7.2.1 ISO and apt-update to 7.2.2*, which may
+be why a board is described as "7.2.1"; which ISO this board started from is
+unknown. JetPack 7.2.1 as a release was not tested.
 
 ## 2. Problems, causes and fixes, by commit
 
@@ -74,9 +78,15 @@ anything. It is removed in the next commit.
 
 ### `304d384c5` — iptables fallback where ufw's rules cannot load
 
-**Cause (observed).** The Tegra kernel's nf_tables is trimmed. The only
-`nft_*` modules present are `nft_compat`, `nft_nat`, `nft_masq` and
-`nft_chain_nat`; `nft_limit` is not found by `modinfo`. iptables-nft turns
+**Cause (observed).** The shipped Tegra kernel's nf_tables is trimmed. The
+running kernel's own config (`/proc/config.gz`) has `# CONFIG_NFT_LIMIT is not
+set`, `# CONFIG_NFT_CT is not set`, `# CONFIG_NFT_LOG is not set` and
+`# CONFIG_NFT_REJECT is not set`, while `CONFIG_NF_TABLES=m`, `NFT_COMPAT=m`,
+`NFT_NAT=m`, `NFT_MASQ=m` and the xt matches (`NETFILTER_XT_MATCH_LIMIT`,
+`..._CONNTRACK`, `..._ADDRTYPE`, `..._MULTIPORT`, `NETFILTER_XT_TARGET_LOG`) are
+`=m`. The only `nft_*` modules present are `nft_compat`, `nft_nat`, `nft_masq` and
+`nft_chain_nat`; no `nft_limit`/`nft_ct`/`nft_log` symbols exist in the kernel
+at all. NVIDIA does not document any of this (section 7). iptables-nft turns
 `-m limit` into a native `limit` expression, so every ufw rule that rate-limits
 its log line (five in the stock files: `ufw-not-local`, the LOGGING section,
 `ufw-user-limit`) is refused with the generic `RULE_APPEND failed (No such file
@@ -90,6 +100,15 @@ Isolated in a throwaway network namespace (host rules untouched):
 | `-m limit` | **fails** | ok | `limit rate` **fails** |
 | `-j LOG` | ok | ok | `log` + `limit` **fails** |
 | `-m addrtype`, `-m conntrack`, `-m recent`, `-j REJECT`, `multiport` | ok | ok (addrtype tested) | `ct state` **fails** |
+
+**Corroboration (secondary, NVIDIA forum).** A user reported the same
+`ERROR: problem running ufw-init` / `RULE_APPEND failed (No such file or
+directory)` on JetPack 7.2 on a **Jetson AGX Orin** ("JetPack 7.2 Firewall Missing
+/ UFW init Error", 2026-06-25), so this is not specific to the Orin Nano Super.
+NVIDIA's reply in that thread points to JetPack 6.2.2 and Jetson Platform
+Services; it gives no kernel fix. Another user there posts an iptables +
+`-m conntrack` ruleset said to mirror Platform Services' `jetson-firewall.sh`
+(not verified by me) — the same approach as this fallback.
 
 So native nft cannot match connection state on this kernel, and the legacy
 backend was rejected because Docker and NetworkManager's shared-AP rules already
@@ -142,7 +161,10 @@ the clock has not synced yet).
   `dhcpd.conf` with no subnets, so dhcpd exits 1. NVIDIA's USB device mode
   (`/opt/nvidia/l4t-usb-device-mode/nv-l4t-usb-device-mode-runtime-start.sh`)
   starts `/usr/sbin/dhcpd` itself with its own config, so the *package* is
-  needed but these two *units* are not.
+  needed but these two *units* are not. The dependency is **undeclared**: `dpkg -s
+  nvidia-l4t-usb-service` (39.2.2) lists only `Recommends: libnotify-bin,
+  libglib2.0-bin`, and `/usr/sbin/dhcpd` belongs to `isc-dhcp-server`. Removing that
+  package would silently break USB-mode DHCP, which is why the step keeps it.
 - Provenance: `isc-dhcp-server` is in the image's 2025-07-02 `apt-get install`;
   `dnsmasq` is pre-installed and was upgraded 2.90 → 2.91. Both units are
   enabled although the preset is `disabled`.
@@ -203,9 +225,14 @@ failed. The hotspot's dnsmasq (same pid) still held `10.42.0.1:53` and
 - **USB device mode** was not started, so NVIDIA's `dhcpd` path is shown
   unchanged, not shown working.
 - **Other JetPack 7.x versions and other boards.** One Orin Nano Super only.
-- **NVIDIA documentation.** I did not check any of this against NVIDIA's Jetson
-  Linux documentation, and found no NVIDIA statement about the missing
-  nf_tables modules. The kernel facts above come from the running board.
+- **NVIDIA documentation, partly.** Section 7 lists what was checked (the R39.2,
+  39.2.1 and 39.2.2 release notes and the R39.2 developer-guide pages named
+  there). Not opened: the sample rootfs "Package Manifest" page, Jetson Platform
+  Services' own documentation, and the kernel source tree. NVIDIA documents
+  nothing about the missing nf_tables options; those facts come from the running
+  board's kernel config.
+- **Rebuilding the kernel** with `CONFIG_NFT_LIMIT`/`NFT_CT`/`NFT_LOG`/`NFT_REJECT`
+  (the generic route NVIDIA documents, section 7) was not tried.
 
 ## 5. Open items (not investigated)
 
@@ -244,7 +271,39 @@ failed. The hotspot's dnsmasq (same pid) still held `10.42.0.1:53` and
   ClawBox owner may run on their own box. The step does leave a running unit and
   a configured isc unit alone.
 
-## 7. References actually used
+## 7. Claims checked against NVIDIA documentation (2026-12-19)
+
+Pages were downloaded and searched as text: R39.2.0 / 39.2.1 / 39.2.2 release
+notes (PDF), the R39.2 developer-guide pages *Kernel Customization*, *Bring Your
+Own Kernel*, *Root File System* and the Orin *Platform Power and Performance*
+page, the JetPack 7.2.1 / 7.2.2 download pages, and the Orin Nano developer-kit
+user-guide pages. NVIDIA forum threads are secondary and marked as such.
+"Confirmed" = a primary NVIDIA page says it; "not documented" = I searched and found
+nothing, which is weaker than "NVIDIA says it is absent".
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| JetPack 7.2.x is Jetson Linux R39.2.x | **Confirmed** | 39.2.2 notes: "latest Jetson Linux release that supports NVIDIA JetPack 7.2.2"; 7.2.1 page pairs it with 39.2.1 — [39.2.2 notes][rn2202], [7.2.2][jp722], [7.2.1][jp721] |
+| "JetPack 7.2.1 / L4T R39.2.2" | **Contradicted** | 39.2.2 is JetPack 7.2.2. NVIDIA's 7.2.2 page says to download the 7.2.1 ISO and apt-update — [7.2.2][jp722]. Board reports 7.2.2 (observed). |
+| Ubuntu 24.04 base, kernel 6.8, Orin supported | **Confirmed** | 39.2.2 notes §1: "Linux Kernel 6.8 … Ubuntu 24.04-based root file system … supports the NVIDIA Jetson Thor and Jetson Orin platforms"; platform table "Sample rootfs … Ubuntu 24.04", "Supported Linux kernel version 6.8" — [39.2.2 notes][rn2202] |
+| Exact kernel build `6.8.12-1029-tegra`; Ubuntu *24.04.5* | **Not documented** | NVIDIA says "6.8" / "24.04"; the point release and build string are from the board. |
+| CUDA 13.2 | **Confirmed** | 7.2.2 page lists CUDA 13.2.2; board has `cuda-toolkit-13-2 13.2.2-1`. NVIDIA does not map that to nvcc's "13.2.86" component build. |
+| `nvidia-jetpack` is installed with apt | **Confirmed** | Orin Nano user guide, *JetPack SDK Setup*: `sudo apt update` / `sudo apt install nvidia-jetpack`; check with `cat /etc/nv_tegra_release` — [setup][jpsetup], [CUDA setup][jpcuda]. Board's apt sources: `repo.download.nvidia.com/jetson/{common,som,ffmpeg} r39.2` (observed). |
+| (not used) | — | `docs.nvidia.com/jetson/jetpack/install-setup/` is the **JetPack 6.x** guide (r36.4, CUDA 12.2 package list); it does not describe 7.2 and was not relied on. |
+| `CONFIG_NFT_LIMIT` / `CONFIG_NFT_CT` are off in the shipped kernel | **Not documented by NVIDIA; confirmed on the board** | No hit for nftables / nf_tables / netfilter / iptables / ufw in the release notes or the developer-guide pages above (the only "firewall" hit is an unrelated Tegra CBB patch title). `/proc/config.gz` on the board: both `is not set` (section 2). |
+| NVIDIA documents enabling them | **Not documented (generic route only)** | *Kernel Customization* covers rebuilding the kernel and out-of-tree modules; *Bring Your Own Kernel* says to enable options with `./scripts/config --file arch/arm64/configs/defconfig --enable <config>` (its example is `CONFIG_ARM64_PMEM`) — [Kernel Customization][kc], [BYOK][byok]. Nothing about nf_tables. Untried here. |
+| A known ufw issue on JetPack 7.2 | **Not in NVIDIA docs; reported on the forum (secondary)** | [Forum thread][ufwthread]: same `ufw-init` / `RULE_APPEND` output on JetPack 7.2, AGX Orin; NVIDIA staff suggest JetPack 6.2.2 / Platform Services; no fix given. |
+| USB device mode: virtual Ethernet at 192.168.55.1 and an L4T-README mass-storage drive | **Confirmed** | Orin Nano developer-kit guide, *Hardware Layout*, "USB Device Mode exposes … USB Mass Storage device for the L4T-README drive … USB Ethernet (RNDIS) device … Jetson at 192.168.55.1" — [hardware layout][hw] |
+| USB device mode uses `dhcpd` | **Not documented by NVIDIA; confirmed on the board; forum agrees (secondary)** | Board: `nv-l4t-usb-device-mode-runtime-start.sh` writes `dhcpd.conf` and runs `/usr/sbin/dhcpd` (read). Forum, Orin NX / JetPack 5.1.2: `dhcpd` with `/opt/nvidia/l4t-usb-device-mode/dhcpd.conf` on `l4tbr0` — [thread][l4tbr0]. Dependency is undeclared (section 2). |
+| `dnsmasq` / `isc-dhcp-server` are on NVIDIA's rootfs | **Not documented** | *Root File System* (R39.2.1) describes `samplefs` flavours (the prebuilt sample rootfs is the *desktop* flavour, plus *minimal* and *basic*) and names neither package. It mentions a separate "Package Manifest" page, not opened — [Root File System][rootfs]. Both packages are on this board (apt log), which does not show NVIDIA put them there. |
+| Power: MAXN_SUPER on Orin Nano | **Confirmed, with a qualifier** | Dev guide: available "only when flashing with jetson-orin-nano-devkit-super or jetson-orin-nano-devkit-super-maxn", and it calls MAXN and MAXN_SUPER "experimental" — [power guide][power]. Notes: 39.2.0 known issue 6279443 (units updated to 7.2 by ISO keep their old profile, no automatic Super); 39.2.1 (ISO flashes the Orin Nano dev kit with the Super configuration by default) — [39.2.0][rn2200], [39.2.1][rn2201]. Board: the installer logged `nvpmodel mode 2 (MAXN_SUPER)` and `jetson_clocks: applied` (observed). |
+| `jetson_clocks` pins static maximum CPU/GPU/EMC clocks, limited by the nvpmodel mode | **Confirmed** | Power guide, "Maximizing Jetson Orin Series Performance" — [power guide][power] |
+| Reboot risk with a reduced EMC power mode | **Confirmed (known issue 6236259, still listed in 39.2.2)** | Setting EMC below Fmax through `nvpmodel.service` at systemd init "can cause system crashes upon reboot", especially with a display; the table lists Orin Nano 8GB **7W** (2133 MHz). MAXN_SUPER is not in that table. Untested here, and no reboot was done — [39.2.2 notes][rn2202] |
+
+Two things this check changed in the write-up: the version correction in section
+1, and the USB-mode finding that `isc-dhcp-server` is an undeclared dependency.
+
+## 8. References actually used
 
 - Ubuntu security docs, *Firewall*: iptables-nft is the default backend since
   Ubuntu 20.10, `iptables` is a compatibility wrapper
@@ -261,6 +320,33 @@ failed. The hotspot's dnsmasq (same pid) still held `10.42.0.1:53` and
 - NVIDIA's `nv-l4t-usb-device-mode-runtime-start.sh`, read locally from
   `/opt/nvidia/l4t-usb-device-mode/`.
 
+NVIDIA (primary unless marked):
+
+- [Jetson Linux R39.2.2 release notes][rn2202] ·
+  [R39.2.1][rn2201] · [R39.2.0][rn2200]
+- [JetPack 7.2.2][jp722] · [JetPack 7.2.1][jp721] download/notes pages
+- [Orin Nano developer-kit guide: JetPack SDK Setup][jpsetup],
+  [CUDA Setup][jpcuda], [Hardware Layout][hw]
+- R39.2 developer guide: [Kernel Customization][kc], [Bring Your Own Kernel][byok],
+  [Platform Power and Performance (Orin)][power]; R39.2.1 [Root File System][rootfs]
+- Secondary (forum): [JetPack 7.2 Firewall Missing / UFW init Error][ufwthread],
+  [DHCPD floods DHCPREQUEST via l4tbr0][l4tbr0]
+
 A web search for the `-m limit` ENOENT turned up only generic explanations
 (an unsupported extension or missing module); the cause here rests on the
-namespace tests above, not on a published source.
+shipped kernel config and the namespace tests above.
+
+[rn2202]: https://docs.nvidia.com/jetson/archives/r39.2.2/ReleaseNotes/Jetson_Linux_Release_Notes_r39.2.2.pdf
+[rn2201]: https://docs.nvidia.com/jetson/archives/r39.2.1/ReleaseNotes/Jetson_Linux_Release_Notes_r39.2.1.pdf
+[rn2200]: https://docs.nvidia.com/jetson/archives/r39.2/ReleaseNotes/Jetson_Linux_Release_Notes_r39.2.pdf
+[jp722]: https://developer.nvidia.com/embedded/jetpack/downloads/archive-7.2.2
+[jp721]: https://developer.nvidia.com/embedded/jetpack/downloads/archive-7.2.1
+[jpsetup]: https://docs.nvidia.com/jetson/orin-nano-devkit/user-guide/latest/setup_jetpack.html
+[jpcuda]: https://docs.nvidia.com/jetson/orin-nano-devkit/user-guide/latest/setup_cuda.html
+[hw]: https://docs.nvidia.com/jetson/orin-nano-devkit/user-guide/latest/hardware_layout.html
+[kc]: https://docs.nvidia.com/jetson/archives/r39.2/DeveloperGuide/SD/Kernel/KernelCustomization.html
+[byok]: https://docs.nvidia.com/jetson/archives/r39.2/DeveloperGuide/SD/Kernel/BringYourOwnKernel.html
+[power]: https://docs.nvidia.com/jetson/archives/r39.2/DeveloperGuide/SD/PlatformPowerAndPerformance/JetsonOrinNanoSeriesJetsonOrinNxSeriesAndJetsonAgxOrinSeries.html
+[rootfs]: https://docs.nvidia.com/jetson/archives/r39.2.1/DeveloperGuide/SD/RootFileSystem.html
+[ufwthread]: https://forums.developer.nvidia.com/t/jetpack-7-2-firewall-missing-ufw-init-error/374550
+[l4tbr0]: https://forums.developer.nvidia.com/t/dhcpd-floods-dhcprequest-via-l4tbr0/291455
