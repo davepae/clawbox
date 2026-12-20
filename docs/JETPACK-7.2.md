@@ -257,7 +257,7 @@ failed. The hotspot's dnsmasq (same pid) still held `10.42.0.1:53` and
 ## 6. JetPack-7-gated vs behaviour changes to discuss separately
 
 **Inert unless the condition holds (low-risk, gated by what they detect):**
-- `9e1439a58`: PEP 668 flag (only if `EXTERNALLY-MANAGED` exists), snapd install
+- `9e1439a58`: jtop skipped with a warning when `EXTERNALLY-MANAGED` exists (see section 9), snapd install
   (only if `snap` is missing), polkit `rules.d` rule (ignored by polkit 0.105),
   platform report (informational).
 - `ebc65ed46` fallback: selected by a capability probe (`-m limit` → ENOENT), not
@@ -357,6 +357,15 @@ shipped kernel config and the namespace tests above.
 
 ## 9. Rebase onto upstream `beta`
 
+- **Trimmed for beta (`install.sh` only).** Beta's `install-clawkeep-pep668.test.ts`
+  forbids `--break-system-packages` anywhere in `install.sh`, and
+  `install-step-counter.test.ts` counts every `log "` call. So on this branch the
+  jtop step does **not** install with `--break-system-packages` on a PEP 668 host:
+  it prints a warning and skips jtop (the install continues, only the jtop monitor
+  is missing), and the platform report uses `echo`, not `log`. This differs from
+  the on-device run, where jtop was installed with the flag (observed on the old
+  hashes); on this branch jtop is **not installed** on JetPack 7 unless the
+  maintainers choose an approach (e.g. a root-owned venv).
 - Rebased with `git rebase --onto upstream/beta 957a837`: no conflicts. Beta has
   no commits touching `scripts/clawbox-firewall.sh`, `config/49-clawbox-updates.rules`
   or `docs/agents/update-and-install.md`. `step_jtop_install` and

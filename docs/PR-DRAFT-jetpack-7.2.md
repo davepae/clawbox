@@ -25,7 +25,7 @@ claim JetPack 7.2 is supported; the installer still says it is not.
 
 What changed, by commit:
 
-- `9e1439a58` — jtop under PEP 668, a polkit `rules.d` rule for polkitd 124,
+- `9e1439a58` — jtop is skipped with a warning on a PEP 668 host (beta's tests forbid `--break-system-packages`; the original branch installed it with the flag), a polkit `rules.d` rule for polkitd 124,
   snapd before the Chromium snap, and a platform report. Each is gated on what it
   detects (the `EXTERNALLY-MANAGED` marker, a missing `snap`, polkit version).
 - `1f8e690d6` — if `ufw --force enable` fails or ufw is not active afterwards, run

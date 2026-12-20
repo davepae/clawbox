@@ -13736,20 +13736,18 @@ step_jtop_install() {
   # (7.3.0 knows L4T 39.2.x = JetPack 7.2.x).
   #
   # JetPack 7 (Ubuntu 24.04) marks the system Python externally managed
-  # (PEP 668), so the plain `pip3 install` below exits 1 there and, under
+  # (PEP 668), so the plain jetson-stats install below exits 1 there and, under
   # `set -e`, ended the whole install at this step. jtop runs as a root
-  # service (jtop.service) out of the system site-packages, so it cannot move
-  # into a pipx venv like the clawbox user's tools; jetson-stats' own README
-  # gives `sudo pip3 install --break-system-packages -U jetson-stats` for
-  # Ubuntu 24.04, and that is used ONLY where the EXTERNALLY-MANAGED marker
-  # exists. JetPack 6.2 keeps the plain install. jtop is a monitoring tool and
-  # nothing else in the install depends on it, so a failure is a warning.
-  local pep668_flag=""
+  # service out of the system site-packages, so it cannot move into a pipx
+  # venv like the clawbox user's tools, and this installer never passes
+  # the PEP 668 override flag (see install-clawkeep-pep668.test.ts). So on a PEP 668
+  # host jtop is skipped with a warning instead of failing the install; jtop is
+  # a monitoring tool and nothing else in the install depends on it.
   if python3 -c 'import sys, sysconfig, os; sys.exit(0 if os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED")) else 1)' 2>/dev/null; then
-    pep668_flag="--break-system-packages"
-    echo "  System Python is externally managed (PEP 668, JetPack 7 / Ubuntu 24.04): installing jetson-stats as its README says for 24.04"
+    echo "  Warning: system Python is externally managed (PEP 668, JetPack 7 / Ubuntu 24.04): skipping jtop (jetson-stats); only the jtop monitor is missing" >&2
+    return 0
   fi
-  if ! pip3 install $pep668_flag -U jetson-stats; then
+  if ! pip3 install -U jetson-stats; then
     echo "  Warning: jtop (jetson-stats) did not install (non-fatal; only the jtop monitor is missing)" >&2
     return 0
   fi
@@ -17832,7 +17830,7 @@ echo "=== ClawBox Installer ==="
 # host with "no verdict" rather than with the last run's "ok".
 invalidate_provision_status || true
 
-log "Checking the Jetson platform..."
+echo "Checking the Jetson platform..."
 report_jetson_platform
 log "Ensuring clawbox user exists..."
 step_ensure_user
