@@ -147,9 +147,6 @@ enable_if_inactive() {
     ufw --force reload >/dev/null 2>&1 || true
     return 0
   fi
-  # Best-effort: the Tegra kernel does not autoload these, and ufw's stock rules
-  # (-m limit, -j LOG) fail to load without them.
-  modprobe xt_limit xt_LOG nf_log_syslog 2>/dev/null || true
   # ufw-init sets the final INPUT DROP policy even when before.rules/user.rules
   # failed to load, leaving a DROP policy with no loopback/established accepts:
   # DNS, DHCP and the 127.0.0.53 stub all die. So a failed or inactive enable
@@ -161,6 +158,132 @@ enable_if_inactive() {
     log "WARNING: ufw enable failed; rolled back (ufw disabled, INPUT policy ACCEPT) — inbound is NOT filtered" >&2
     return 1
   fi
+}
+
+# ── Kernels that cannot load ufw's stock rules ───────────────────────────────
+# JetPack 7.2's Tegra kernel (6.8.12-*-tegra) ships a trimmed nf_tables: only
+# nft_compat/nft_nat/nft_masq/nft_chain_nat exist, with no nft_limit, nft_ct or
+# nft_log. iptables-nft turns `-m limit` into a NATIVE limit expression, so every
+# ufw rule that rate-limits its log line (before.rules' ufw-not-local, the whole
+# LOGGING section, ufw-user-limit) is refused with the generic
+# `RULE_APPEND failed (No such file or directory)`. Loading xt_limit does not
+# help: it is not the module iptables-nft asks for. `-m conntrack`, `-m
+# multiport` and `-m addrtype` still work, through nft_compat, so a small
+# ruleset that avoids `limit` loads fine. Native nft cannot be the fallback: it
+# has no `ct state` here either.
+#
+# Probed in a scratch chain BEFORE ufw is touched, because `ufw enable` on such a
+# kernel installs the final INPUT DROP policy even though its rules failed to
+# load (see enable_if_inactive). Only that exact signature selects the
+# fallback: a missing iptables, no root or no netfilter at all leaves ufw in
+# charge, as before.
+ufw_rules_loadable() {
+  local err="" rc=0
+  command -v iptables >/dev/null 2>&1 || return 0
+  iptables -w -F CLAWBOX-PROBE >/dev/null 2>&1 || true
+  iptables -w -N CLAWBOX-PROBE >/dev/null 2>&1 || true
+  err="$(iptables -w -A CLAWBOX-PROBE -m limit --limit 3/min --limit-burst 10 -j RETURN 2>&1)" || rc=$?
+  iptables -w -F CLAWBOX-PROBE >/dev/null 2>&1 || true
+  iptables -w -X CLAWBOX-PROBE >/dev/null 2>&1 || true
+  [ "$rc" -eq 0 ] && return 0
+  grep -q 'No such file or directory' <<<"$err" && return 1
+  return 0
+}
+
+# The fallback policy: the same allowlist as the ufw path, in one iptables chain.
+# INPUT's policy is NEVER touched — the chain is jumped to from the top of INPUT
+# and ends in DROP, so if anything here fails to load the box is merely
+# unfiltered, never cut off. Rules live in root-owned files under /etc and a
+# boot unit restores them; nothing root runs is read from the checkout.
+readonly FB_DIR="/etc/clawbox/firewall"
+readonly FB_UNIT="/etc/systemd/system/clawbox-firewall.service"
+readonly FB_CHAIN="CLAWBOX-IN"
+
+render_fallback_rules() {
+  local fam="$1" net ports="${LAN_TCP_PORTS// /,}"
+  r() { printf -- '-A %s %s\n' "$FB_CHAIN" "$*"; }
+  printf '*filter\n:%s - [0:0]\n' "$FB_CHAIN"
+  r "-i lo -j ACCEPT"
+  r "-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+  r "-m conntrack --ctstate INVALID -j DROP"
+  r "-p udp --dport 5353 -j ACCEPT"                       # mDNS (clawbox.local)
+  if [ "$fam" = 4 ]; then
+    for net in destination-unreachable time-exceeded parameter-problem echo-request; do
+      r "-p icmp --icmp-type $net -j ACCEPT"
+    done
+    r "-p udp --sport 67 --dport 68 -j ACCEPT"            # DHCP client replies
+    r "-i $IFACE -p udp --dport 67 -j ACCEPT"             # hotspot DHCP
+    for net in 10.42.0.0/24 10.43.0.0/24; do               # hotspot DNS (dnsmasq)
+      r "-s $net -p udp --dport 53 -j ACCEPT"
+      r "-s $net -p tcp --dport 53 -j ACCEPT"
+    done
+    for net in $PRIVATE_V4; do                             # incl. 100.64/10 = Tailscale
+      r "-s $net -p tcp -m multiport --dports $ports -j ACCEPT"
+    done
+  else
+    r "-p icmpv6 -j ACCEPT"                               # ND/RA need all of it
+    r "-p udp --sport 547 --dport 546 -j ACCEPT"          # DHCPv6 client replies
+    r "-p tcp -m multiport --dports $ports -j ACCEPT"     # v6 is not source-scoped
+  fi
+  r "-j DROP"
+  printf 'COMMIT\n'
+}
+
+# Load one family and hook it into INPUT. Chain first, hook second, so INPUT
+# never jumps into an empty chain that is mid-load.
+fallback_load() {
+  local ipt="$1" file="$2"
+  "$ipt" -w -F "$FB_CHAIN" >/dev/null 2>&1 || true
+  "${ipt}-restore" --noflush < "$file" || return 1
+  "$ipt" -w -C INPUT -j "$FB_CHAIN" 2>/dev/null || "$ipt" -w -I INPUT 1 -j "$FB_CHAIN"
+}
+
+fallback_unload() {
+  local ipt
+  for ipt in iptables ip6tables; do
+    while "$ipt" -w -D INPUT -j "$FB_CHAIN" 2>/dev/null; do :; done
+    "$ipt" -w -F "$FB_CHAIN" >/dev/null 2>&1 || true
+    "$ipt" -w -X "$FB_CHAIN" >/dev/null 2>&1 || true
+  done
+}
+
+apply_iptables_fallback() {
+  log "ufw's stock rules cannot load on this kernel (no nft_limit): using the iptables fallback"
+  mkdir -p "$FB_DIR"
+  render_fallback_rules 4 > "$FB_DIR/rules.v4"
+  render_fallback_rules 6 > "$FB_DIR/rules.v6"
+  chmod 0644 "$FB_DIR/rules.v4" "$FB_DIR/rules.v6"
+
+  # The boot half. Same shape as ufw.service (before network-pre), restoring the
+  # root-owned files above. A failure at boot leaves INPUT at ACCEPT.
+  cat > "$FB_UNIT" <<UNIT
+[Unit]
+Description=ClawBox inbound firewall (iptables fallback: ufw cannot load on this kernel)
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target local-fs.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'iptables -w -F $FB_CHAIN 2>/dev/null; iptables-restore --noflush $FB_DIR/rules.v4 && { iptables -w -C INPUT -j $FB_CHAIN 2>/dev/null || iptables -w -I INPUT 1 -j $FB_CHAIN; }'
+ExecStart=/bin/sh -c 'ip6tables -w -F $FB_CHAIN 2>/dev/null; ip6tables-restore --noflush $FB_DIR/rules.v6 && { ip6tables -w -C INPUT -j $FB_CHAIN 2>/dev/null || ip6tables -w -I INPUT 1 -j $FB_CHAIN; }'
+ExecStop=-/bin/sh -c 'iptables -w -D INPUT -j $FB_CHAIN; ip6tables -w -D INPUT -j $FB_CHAIN'
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  chmod 0644 "$FB_UNIT"
+
+  if ! fallback_load iptables "$FB_DIR/rules.v4" || ! fallback_load ip6tables "$FB_DIR/rules.v6"; then
+    fallback_unload
+    log "WARNING: iptables fallback failed to load; removed it (INPUT untouched) — inbound is NOT filtered" >&2
+    return 1
+  fi
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable clawbox-firewall.service >/dev/null 2>&1 || true
+  log "iptables fallback active (chain $FB_CHAIN); restored at boot by clawbox-firewall.service"
 }
 
 # Retire rules left by an EARLIER generation of this script — `clawbox-v*` with a
@@ -284,6 +407,13 @@ main() {
   #                   until step 3 an inactive ufw reports no rules at all, and
   #                   because deleting before adding is what could leave the box
   #                   with a DROP policy and no way in.
+  if ! ufw_rules_loadable; then
+    # ufw stays disabled (its enable would leave INPUT at DROP); see above.
+    apply_iptables_fallback || return 1
+    disable_unused_rpcbind
+    return 0
+  fi
+
   apply_defaults
   apply_rules
   enable_if_inactive
