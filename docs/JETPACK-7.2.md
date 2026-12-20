@@ -1,0 +1,266 @@
+# ClawBox on JetPack 7.2 (Jetson Orin Nano Super)
+
+Status: **unofficial, single-board report.** Everything below was done and
+checked on one board on 2026-12-19, on branch `jetpack-7.2-orin` (five commits on
+top of `main` at `957a837`). ClawBox ships on JetPack 6.2; the installer itself
+says JetPack 7.2.x is not a supported platform. Nothing here claims it is.
+
+Each claim below is marked by how it was established: **observed** (seen on the
+board or in the install logs), **read** (from source or config, not run), or
+**inferred** (reasoned from the two, not directly seen).
+
+## 1. Hardware and versions (observed)
+
+| Item | Value |
+|---|---|
+| Board | NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super (`/proc/device-tree/model`) |
+| JetPack | `nvidia-jetpack 7.2.2-b56` (dpkg) |
+| Jetson Linux | R39, REVISION 2.2 (`/etc/nv_tegra_release`; `nvidia-l4t-core 39.2.2-20261112230500`) |
+| OS | Ubuntu 24.04.5 LTS |
+| Kernel | `6.8.12-1029-tegra` |
+| CUDA | 13.2 (nvcc 13.2.86) |
+| iptables / nftables / ufw | 1.8.10 (nf_tables backend) / 1.0.9 / 0.36.2 |
+| polkit | `polkitd 124-2ubuntu1.24.04.4` |
+
+Note: the brief for this write-up said "JetPack 7.2.1"; the board reports
+**7.2.2**. 7.2.1 was not tested.
+
+## 2. Problems, causes and fixes, by commit
+
+### `f92249f7e` — installer fixes for JetPack 7 (jtop, polkit, Chromium)
+
+Files: `install.sh`, `config/49-clawbox-updates.rules`. Read from the diff; this
+commit predates the rest of the work.
+
+| Problem | Root cause (from the commit's own comments) | Fix | Status on this board |
+|---|---|---|---|
+| jtop install aborts the whole install | Ubuntu 24.04 marks system Python externally managed (PEP 668), so `pip3 install jetson-stats` exits 1 and `set -e` ends the run | `--break-system-packages -U`, used only where the `EXTERNALLY-MANAGED` marker exists; failure downgraded to a warning | **Observed:** run 3 installed `jetson-stats 7.3.0`; `jtop --version` prints 7.3.0. The pre-fix abort was not reproduced here. |
+| `clawbox` user loses Wi-Fi scan / setup hotspot / network changes | polkitd 124 reads only `rules.d`; the `.pkla` grant is in the separate `polkitd-pkla` package, which is only suggested | The same NetworkManager action list as a `rules.d` JavaScript rule (inert on polkit 0.105 / JetPack 6.2) | **Observed:** rule file installed; as the `clawbox` user `nmcli device wifi list` returns SSIDs. That is a list of scan results, **not** a test that a rescan or hotspot change is authorised for that user. |
+| `snap install chromium` aborts when `snap` is absent | Ubuntu ships Chromium for arm64 only as a snap; some images have no snapd | Install and enable snapd first if `snap` is missing | **Not exercised:** `snap` was already present, so that branch never ran. The snap Chromium install itself succeeded (159.0.8154.107). |
+| (informational) | — | `report_jetson_platform` prints the Jetson Linux / Ubuntu release and a "not a supported platform" note for R39 | Observed in the log header |
+
+### `2a76d9341` — roll back a failed `ufw enable`
+
+**Symptom (observed).** Twice the installer cut the board's network around the
+firewall step (step 15). Both logs show the same sequence: `ERROR: problem
+running ufw-init`, `RULE_APPEND failed (No such file or directory)` on
+`before.rules` / `user.rules` / `user6.rules`, "firewall step failed
+(non-fatal)", and from then on every network call fails with `Temporary failure
+in name resolution` (jtop, Ollama). After the second drop the wired icon showed
+no internet and the desktop hung at the NVIDIA splash; power was pulled each
+time.
+
+**Cause (read + inferred).** In `/usr/lib/ufw/ufw-init-functions`, `ufw_start`
+sets the final `INPUT` policy last, and it does so even when loading
+`before.rules` failed (the failure only sets `error="yes"`). `before.rules` holds
+the loopback and established/related accepts. With those missing, an `INPUT`
+policy of DROP blocks DNS replies, DHCP and the `127.0.0.53` resolver stub. The
+DROP policy itself was **not captured**: a reboot cleared it before anyone
+looked, and the drop-window journals were lost to the power pulls. This is an
+inference from the code and the log sequence.
+
+**Fix.** After `ufw --force enable`, if it failed or ufw is not active:
+`ufw --force disable`, `iptables/ip6tables -P INPUT ACCEPT`, a warning, and a
+non-zero return (the installer step stays non-fatal).
+
+**Verified (observed).** Run 3, with the rollback in place: ufw failed to load
+again, the log shows the rollback line, `iptables -S` showed `-P INPUT ACCEPT`,
+and `getent hosts ollama.com` resolved. The installer then ran to the end.
+
+Caveat: this commit also added `modprobe xt_limit xt_LOG nf_log_syslog`. That
+line was wrong: extra arguments to `modprobe` are module *parameters*
+(`xt_limit: unknown parameter 'xt_LOG' ignored` in dmesg), and it did not fix
+anything. It is removed in the next commit.
+
+### `304d384c5` — iptables fallback where ufw's rules cannot load
+
+**Cause (observed).** The Tegra kernel's nf_tables is trimmed. The only
+`nft_*` modules present are `nft_compat`, `nft_nat`, `nft_masq` and
+`nft_chain_nat`; `nft_limit` is not found by `modinfo`. iptables-nft turns
+`-m limit` into a native `limit` expression, so every ufw rule that rate-limits
+its log line (five in the stock files: `ufw-not-local`, the LOGGING section,
+`ufw-user-limit`) is refused with the generic `RULE_APPEND failed (No such file
+or directory)`. `xt_limit` is present and was loaded, and the failure persisted,
+so "modprobe xt_limit" is not the answer.
+
+Isolated in a throwaway network namespace (host rules untouched):
+
+| Rule | iptables-nft | iptables-legacy | native `nft` |
+|---|---|---|---|
+| `-m limit` | **fails** | ok | `limit rate` **fails** |
+| `-j LOG` | ok | ok | `log` + `limit` **fails** |
+| `-m addrtype`, `-m conntrack`, `-m recent`, `-j REJECT`, `multiport` | ok | ok (addrtype tested) | `ct state` **fails** |
+
+So native nft cannot match connection state on this kernel, and the legacy
+backend was rejected because Docker and NetworkManager's shared-AP rules already
+live in the nft backend (switching would split them; not tried).
+
+**Fix.** `scripts/clawbox-firewall.sh` probes `-m limit` in a scratch chain before
+touching ufw. Only the exact `No such file or directory` signature selects the
+fallback; no `iptables`, no root, or no netfilter leaves ufw in charge, so every
+other board keeps the ufw path and the existing tests' stubbed environment never
+reaches the fallback. The fallback is one `CLAWBOX-IN` chain jumped to from the
+top of `INPUT` and ending in DROP. **The `INPUT` policy is never changed**, so a
+load failure leaves the box unfiltered, never cut off. Allowlist is the same as
+the ufw path: loopback, established/related (INVALID dropped), ICMP, mDNS, DHCP
+client replies, hotspot DHCP on the AP interface and DNS from the two AP
+subnets, and `22 80 443 18789 8090` from RFC1918, link-local and CGNAT (which
+covers Tailscale). Rules are written to root-owned
+`/etc/clawbox/firewall/rules.v{4,6}` and restored at boot by
+`clawbox-firewall.service` (ordered `Before=network-pre.target`, as `ufw.service`
+is); nothing root runs is read from the checkout. A note was added to
+`docs/agents/update-and-install.md`.
+
+### `eff62a02b` — scope the fallback's IPv6 service ports
+
+The fallback originally accepted the five service ports from any IPv6 source
+(mirroring the ufw path). It now accepts them only from `fe80::/10`, `fc00::/7`
+and `fd7a:115c:a1e0::/48` (the last is inside `fc00::/7`; listed for the
+reader). ICMPv6, DHCPv6 replies and mDNS are unchanged.
+
+**Trade-off, and an owner decision rather than a technical fix.** The script's
+header explains why the ufw path leaves v6 unscoped: on a dual-stack LAN,
+clients may reach the box over its *global* address (the AAAA avahi publishes),
+and a "link-local + ULA only" rule set refuses SSH and the web UI over that
+address. That is now true of the fallback path. This board's LAN uses ULA
+addresses, so it is not affected here. The two paths now differ on purpose.
+
+### `1b9c8ff74` — mask unused dnsmasq, disable unused isc-dhcp-server units
+
+**Symptom (observed).** `systemctl is-system-running` = `degraded`, with
+`dnsmasq.service`, `isc-dhcp-server.service`, `isc-dhcp-server6.service` failed
+at every boot (they fail ~27 s in; `systemctl status` shows a 1969 date because
+the clock has not synced yet).
+
+**Causes (observed from journals and configs).**
+- `dnsmasq.service`: `failed to create listening socket for port 53: Address
+  already in use`. It binds the wildcard `:53`; `systemd-resolved` holds
+  `127.0.0.53` and the hotspot's NetworkManager-spawned dnsmasq holds
+  `10.42.0.1:53`. ClawBox's hotspot uses only that NM instance (the installer
+  writes only `/etc/NetworkManager/dnsmasq-shared.d/`).
+- `isc-dhcp-server{,6}.service`: `INTERFACESv4=""` / `INTERFACESv6=""` and a stock
+  `dhcpd.conf` with no subnets, so dhcpd exits 1. NVIDIA's USB device mode
+  (`/opt/nvidia/l4t-usb-device-mode/nv-l4t-usb-device-mode-runtime-start.sh`)
+  starts `/usr/sbin/dhcpd` itself with its own config, so the *package* is
+  needed but these two *units* are not.
+- Provenance: `isc-dhcp-server` is in the image's 2025-07-02 `apt-get install`;
+  `dnsmasq` is pre-installed and was upgraded 2.90 → 2.91. Both units are
+  enabled although the preset is `disabled`.
+
+**Fix.** `disable_unused_network_daemons` in `scripts/clawbox-firewall.sh`, beside
+`disable_unused_rpcbind`: mask `dnsmasq.service`; disable the two isc units.
+Only a unit that is **not running** is touched, and an isc unit is left alone when
+its `INTERFACES` variable names an interface. Packages stay installed.
+
+**Verified (observed).** After applying: dnsmasq masked (`-> /dev/null`), isc
+units disabled, `reset-failed`, `is-system-running` = `running`, nothing else
+failed. The hotspot's dnsmasq (same pid) still held `10.42.0.1:53` and
+`0.0.0.0:67`; a checksum over NVIDIA's USB-mode scripts,
+`/etc/default/isc-dhcp-server` and `dhcpd.conf` was identical before and after.
+
+## 3. What was tested, and how
+
+- **Full installer, three runs** (`CLAWBOX_BRANCH=jetpack-7.2-orin`). Runs 1 and 2
+  ended in network loss at the firewall step (power pulled). Run 3, with
+  `2a76d9341`, completed all steps: "All 27 checks healthy", llama.cpp built with
+  CUDA (31 min), Ollama and jtop installed.
+- **Kernel capability** per-rule in a throwaway netns (table above); `modinfo`,
+  `lsmod`, `/lib/modules/$(uname -r)` listing.
+- **Fallback ruleset in two namespaces joined by a veth pair**: private source
+  reaches 22/80/18789; 631, 3006 and a non-private source are filtered; ping and
+  established replies work; loopback open. Script run twice: one hook, same rules
+  (idempotent). v6 repeated with ULA / link-local / `fd7a:…` / global sources.
+- **Live host, probed from a temporary veth peer** (interface removed after):
+  same results against the real listeners. For v6, `22` answers; `80` and
+  `18789` answer "refused" for allowed sources (ClawBox binds them on IPv4 only,
+  so the packet passed the firewall and found no listener); global sources are
+  filtered.
+- **Boot unit**: `restart`, `stop`/`start`, and a simulated boot (stop, delete
+  the v6 chain, start) restored the rules from disk with one hook per family.
+- **Safety net on every live change**: a 5-minute `systemd-run` revert timer was
+  armed before applying and cancelled only after DNS, default route,
+  `nmcli networking connectivity check` = `full`, and the ClawBox services
+  (`clawbox-ap`, `-setup`, `-gateway`, `-vault`) checked out.
+- **Unused-daemon step**: stubbed `systemctl`, three scenarios (all inactive;
+  one interface configured; all active), then applied on the board.
+
+## 4. What was NOT tested
+
+- **No reboot** since the firewall unit and the masks were applied. Persistence
+  is verified only as an enabled unit plus the stop/start/simulated-boot cycle.
+- **No real LAN, hotspot, DHCPv6 or router-advertisement client.** The veth peers
+  stand in for LAN hosts. Hotspot DHCP/DNS and Tailscale are covered by the rules
+  and the namespace tests only. This LAN has no IPv6 default route, so IPv6
+  internet was not exercised.
+- **vitest was not run** (not installed on the board) and **no tests were added**
+  for the fallback or the daemon step. The existing
+  `clawbox-firewall-policy.test.ts` stubs `ufw` and `systemctl` and should be
+  unaffected (the probe needs a real `iptables` in `PATH`, and the daemon step
+  sees every stubbed unit as active), but that is reasoned, not run. `bun run
+  lint` and `bun run build` were not run either.
+- **The snapd branch** of `f92249f7e` (see above), the pre-fix jtop failure, and
+  polkit actions beyond listing scan results.
+- **USB device mode** was not started, so NVIDIA's `dhcpd` path is shown
+  unchanged, not shown working.
+- **Other JetPack 7.x versions and other boards.** One Orin Nano Super only.
+- **NVIDIA documentation.** I did not check any of this against NVIDIA's Jetson
+  Linux documentation, and found no NVIDIA statement about the missing
+  nf_tables modules. The kernel facts above come from the running board.
+
+## 5. Open items (not investigated)
+
+- **The desktop hang at the NVIDIA splash after the second power pull** is
+  unexplained. The ufw failure does not obviously cause it: ufw is disabled at
+  boot.
+- Run 1's log shows `clawbox-nvme-boot-order` rewriting the UEFI `BootOrder`.
+  Not looked at beyond reading that log line.
+- The failed ufw runs leave empty `ufw-*` chains hooked in `INPUT` until the next
+  reboot. They sit behind `CLAWBOX-IN`, which ends in DROP, so they are not
+  reached; this was seen, not cleaned up.
+- `ufw` stays installed and its service stays enabled with `ENABLED=no`.
+- The fallback has no logging (the stock ufw log rules are exactly what cannot
+  load) and no `RULE_VERSION`-style retire of older generations.
+- `disable_unused_network_daemons` lives in `clawbox-firewall.sh` only because
+  `disable_unused_rpcbind` does; the file name no longer describes it.
+
+## 6. JetPack-7-gated vs behaviour changes to discuss separately
+
+**Inert unless the condition holds (low-risk, gated by what they detect):**
+- `f92249f7e`: PEP 668 flag (only if `EXTERNALLY-MANAGED` exists), snapd install
+  (only if `snap` is missing), polkit `rules.d` rule (ignored by polkit 0.105),
+  platform report (informational).
+- `304d384c5` fallback: selected by a capability probe (`-m limit` → ENOENT), not
+  by JetPack version. On a kernel that loads ufw's rules nothing changes.
+
+**Behaviour changes upstream may want to decide on their own merits:**
+- `2a76d9341` rollback guard: applies on **every** board. It only acts after a
+  failed enable, but it does change the failure path.
+- `eff62a02b` IPv6 scoping: a *policy* choice. It makes the fallback stricter than
+  the ufw path and can refuse SSH/web UI over a global v6 address (section 2).
+  Upstream may prefer unscoped v6, or scoping on both paths.
+- `1b9c8ff74` masking: applies wherever those units exist and are not running,
+  **not only JetPack 7** (the same image packages are probably on JetPack 6.2, not
+  checked). Masking `dnsmasq.service` in particular is an opinion about what a
+  ClawBox owner may run on their own box. The step does leave a running unit and
+  a configured isc unit alone.
+
+## 7. References actually used
+
+- Ubuntu security docs, *Firewall*: iptables-nft is the default backend since
+  Ubuntu 20.10, `iptables` is a compatibility wrapper
+  (`update-alternatives --display iptables`), and ufw should not be mixed with
+  native nftables rules —
+  <https://documentation.ubuntu.com/security/security-features/network/firewall/>,
+  <https://documentation.ubuntu.com/security/security-features/network/firewall/nftables/>
+- Ubuntu Server docs, *Firewall* (ufw is disabled by default) —
+  <https://ubuntu.com/server/docs/how-to/security/firewalls/>
+- ufw's own init script, read locally: `/usr/lib/ufw/ufw-init-functions`
+  (policy set last; failures only set `error`).
+- jetson-stats' README instruction for Ubuntu 24.04 (`--break-system-packages`),
+  as quoted in the `f92249f7e` comments; not re-read.
+- NVIDIA's `nv-l4t-usb-device-mode-runtime-start.sh`, read locally from
+  `/opt/nvidia/l4t-usb-device-mode/`.
+
+A web search for the `-m limit` ENOENT turned up only generic explanations
+(an unsupported extension or missing module); the cause here rests on the
+namespace tests above, not on a published source.
