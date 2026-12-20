@@ -147,7 +147,20 @@ enable_if_inactive() {
     ufw --force reload >/dev/null 2>&1 || true
     return 0
   fi
-  ufw --force enable >/dev/null
+  # Best-effort: the Tegra kernel does not autoload these, and ufw's stock rules
+  # (-m limit, -j LOG) fail to load without them.
+  modprobe xt_limit xt_LOG nf_log_syslog 2>/dev/null || true
+  # ufw-init sets the final INPUT DROP policy even when before.rules/user.rules
+  # failed to load, leaving a DROP policy with no loopback/established accepts:
+  # DNS, DHCP and the 127.0.0.53 stub all die. So a failed or inactive enable
+  # must be rolled back, never left half-applied.
+  if ! ufw --force enable >/dev/null || ! ufw_is_active; then
+    ufw --force disable >/dev/null 2>&1 || true
+    iptables -P INPUT ACCEPT 2>/dev/null || true
+    ip6tables -P INPUT ACCEPT 2>/dev/null || true
+    log "WARNING: ufw enable failed; rolled back (ufw disabled, INPUT policy ACCEPT) — inbound is NOT filtered" >&2
+    return 1
+  fi
 }
 
 # Retire rules left by an EARLIER generation of this script — `clawbox-v*` with a
