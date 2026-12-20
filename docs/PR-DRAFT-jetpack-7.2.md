@@ -1,7 +1,14 @@
 <!--
 DRAFT. Not opened. Nothing has been filed on ID-Robots/clawbox (no PR, no issue).
-Written for the maintainers to adapt: the branch has five commits that could be
+Written for the maintainers to adapt: the branch has seven commits that could be
 one PR or three (see "Suggested split"). Details and evidence: docs/JETPACK-7.2.md
+
+Base: upstream `beta` (`ed86ee817`); PRs target `beta`, not `main`. Rebased with
+no conflicts and nothing dropped (beta has no PEP 668/jtop, polkit or snapd
+handling). Beta's README still says JetPack 7.x is unsupported and mentions
+PEP 668; maintainers may want to update it. On-device validation was on the
+`main` base, not re-run on beta. The original branch `jetpack-7.2-orin` keeps the
+old hashes.
 -->
 
 # Title
@@ -18,16 +25,16 @@ claim JetPack 7.2 is supported; the installer still says it is not.
 
 What changed, by commit:
 
-- `f92249f7e` — jtop under PEP 668, a polkit `rules.d` rule for polkitd 124,
+- `9e1439a58` — jtop under PEP 668, a polkit `rules.d` rule for polkitd 124,
   snapd before the Chromium snap, and a platform report. Each is gated on what it
   detects (the `EXTERNALLY-MANAGED` marker, a missing `snap`, polkit version).
-- `2a76d9341` — if `ufw --force enable` fails or ufw is not active afterwards, run
+- `1f8e690d6` — if `ufw --force enable` fails or ufw is not active afterwards, run
   `ufw --force disable`, set the `INPUT` policy back to ACCEPT, warn, and return
   non-zero. `ufw-init` sets its final DROP policy even when its rules failed to
   load, which on this board left no loopback/established accepts (DNS and DHCP
   stopped). That mechanism is read from `ufw-init-functions` and inferred from the
   logs; the DROP policy itself was not captured.
-- `304d384c5` — the Tegra kernel's nf_tables has no `nft_limit`, `nft_ct` or
+- `ebc65ed46` — the Tegra kernel's nf_tables has no `nft_limit`, `nft_ct` or
   `nft_log` (the shipped config, read from `/proc/config.gz`, has `# CONFIG_NFT_LIMIT
   is not set`, likewise `NFT_CT`, `NFT_LOG`, `NFT_REJECT`; NVIDIA's docs do not
   mention nftables, netfilter or ufw, and an NVIDIA forum thread reports the same
@@ -38,10 +45,10 @@ What changed, by commit:
   error, loads one `CLAWBOX-IN` chain with the same allowlist, never changes the
   `INPUT` policy, and restores it at boot from root-owned files via
   `clawbox-firewall.service`. Boards where ufw loads are unchanged.
-- `eff62a02b` — in the fallback only, IPv6 service ports are accepted from
+- `1db40d421` — in the fallback only, IPv6 service ports are accepted from
   link-local, ULA and the Tailscale ULA prefix instead of any source (**policy
   change, see below**).
-- `1b9c8ff74` — mask `dnsmasq.service` and disable `isc-dhcp-server{,6}.service`
+- `d00971384` — mask `dnsmasq.service` and disable `isc-dhcp-server{,6}.service`
   when they are not running (and, for isc, have no interfaces configured). They
   fail on every boot of this image and leave the system `degraded`. The hotspot
   uses NetworkManager's own dnsmasq and NVIDIA's USB device mode starts `dhcpd`
@@ -71,18 +78,18 @@ What changed, by commit:
 
 ## For discussion (separate from the fixes)
 
-1. **IPv6 scoping in the fallback (`eff62a02b`).** The ufw path leaves v6 unscoped
+1. **IPv6 scoping in the fallback (`1db40d421`).** The ufw path leaves v6 unscoped
    on purpose (its header: on a dual-stack LAN clients reach the box over its
    global address, which avahi advertises). The fallback is now stricter, so on
    such a LAN SSH and the web UI are refused over the global v6 address and
    clients must use v4 or the ULA/link-local address. Options: keep it, make the
    fallback unscoped to match, or scope both paths.
-2. **Masking `dnsmasq.service` (`1b9c8ff74`).** Not JetPack-7-specific: it acts
+2. **Masking `dnsmasq.service` (`d00971384`).** Not JetPack-7-specific: it acts
    wherever the unit exists and is not running. The same image packages are
    probably on JetPack 6.2 (not checked). Is that an acceptable thing for the
    installer to do on an owner's box? The step leaves a running unit, and an isc
    unit with interfaces configured, alone.
-3. **The rollback guard (`2a76d9341`) runs on every board.** It only acts after a
+3. **The rollback guard (`1f8e690d6`) runs on every board.** It only acts after a
    failed enable.
 4. **The underlying kernel gap is NVIDIA's to decide.** Enabling `CONFIG_NFT_LIMIT`,
    `NFT_CT`, `NFT_LOG` and `NFT_REJECT` in the shipped kernel would let ufw load as
@@ -93,10 +100,10 @@ What changed, by commit:
 
 ## Suggested split
 
-1. `f92249f7e` (installer fixes, individually gated).
-2. `2a76d9341` + `304d384c5` (firewall safety: rollback and the capability-gated
+1. `9e1439a58` (installer fixes, individually gated).
+2. `1f8e690d6` + `ebc65ed46` (firewall safety: rollback and the capability-gated
    fallback), plus the docs.
-3. `eff62a02b` and `1b9c8ff74` only if maintainers agree on the two questions above.
+3. `1db40d421` and `d00971384` only if maintainers agree on the two questions above.
 
 ## How was this tested?
 
@@ -127,7 +134,7 @@ exact checks are in `docs/JETPACK-7.2.md`.
 - [ ] **No reboot** since the firewall unit and masks were applied
 - [ ] **No real LAN, hotspot, DHCPv6 or router-advertisement client**; veth peers
       stand in
-- [ ] The snapd branch of `f92249f7e` was not exercised (`snap` was present)
+- [ ] The snapd branch of `9e1439a58` was not exercised (`snap` was present)
 - [ ] Other JetPack 7.x versions and other boards untested
 
 ## NVIDIA documentation check

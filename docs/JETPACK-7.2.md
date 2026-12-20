@@ -1,8 +1,12 @@
 # ClawBox on JetPack 7.2 (Jetson Orin Nano Super)
 
 Status: **unofficial, single-board report.** Everything below was done and
-checked on one board on 2026-12-19, on branch `jetpack-7.2-orin` (five commits on
-top of `main` at `957a837`). ClawBox ships on JetPack 6.2; the installer itself
+checked on one board on 2026-12-19, on branch `jetpack-7.2-orin` (seven commits on
+top of `main` at `957a837`). This file describes the same work rebased onto
+upstream `beta` (`ed86ee817`, PR #1750) as `jetpack-7.2-orin-beta`; the commit
+hashes below are that branch's. `jetpack-7.2-orin` is kept unchanged because the
+board's installer tracks it (its hashes: `f92249f7e`, `2a76d9341`, `304d384c5`,
+`eff62a02b`, `1b9c8ff74`, `18d6ce63d`, `471e8912a`). ClawBox ships on JetPack 6.2; the installer itself
 says JetPack 7.2.x is not a supported platform. Nothing here claims it is.
 
 Each claim below is marked by how it was established: **observed** (seen on the
@@ -31,7 +35,7 @@ unknown. JetPack 7.2.1 as a release was not tested.
 
 ## 2. Problems, causes and fixes, by commit
 
-### `f92249f7e` — installer fixes for JetPack 7 (jtop, polkit, Chromium)
+### `9e1439a58` — installer fixes for JetPack 7 (jtop, polkit, Chromium)
 
 Files: `install.sh`, `config/49-clawbox-updates.rules`. Read from the diff; this
 commit predates the rest of the work.
@@ -43,7 +47,7 @@ commit predates the rest of the work.
 | `snap install chromium` aborts when `snap` is absent | Ubuntu ships Chromium for arm64 only as a snap; some images have no snapd | Install and enable snapd first if `snap` is missing | **Not exercised:** `snap` was already present, so that branch never ran. The snap Chromium install itself succeeded (159.0.8154.107). |
 | (informational) | — | `report_jetson_platform` prints the Jetson Linux / Ubuntu release and a "not a supported platform" note for R39 | Observed in the log header |
 
-### `2a76d9341` — roll back a failed `ufw enable`
+### `1f8e690d6` — roll back a failed `ufw enable`
 
 **Symptom (observed).** Twice the installer cut the board's network around the
 firewall step (step 15). Both logs show the same sequence: `ERROR: problem
@@ -76,7 +80,7 @@ line was wrong: extra arguments to `modprobe` are module *parameters*
 (`xt_limit: unknown parameter 'xt_LOG' ignored` in dmesg), and it did not fix
 anything. It is removed in the next commit.
 
-### `304d384c5` — iptables fallback where ufw's rules cannot load
+### `ebc65ed46` — iptables fallback where ufw's rules cannot load
 
 **Cause (observed).** The shipped Tegra kernel's nf_tables is trimmed. The
 running kernel's own config (`/proc/config.gz`) has `# CONFIG_NFT_LIMIT is not
@@ -130,7 +134,7 @@ covers Tailscale). Rules are written to root-owned
 is); nothing root runs is read from the checkout. A note was added to
 `docs/agents/update-and-install.md`.
 
-### `eff62a02b` — scope the fallback's IPv6 service ports
+### `1db40d421` — scope the fallback's IPv6 service ports
 
 The fallback originally accepted the five service ports from any IPv6 source
 (mirroring the ufw path). It now accepts them only from `fe80::/10`, `fc00::/7`
@@ -144,7 +148,7 @@ and a "link-local + ULA only" rule set refuses SSH and the web UI over that
 address. That is now true of the fallback path. This board's LAN uses ULA
 addresses, so it is not affected here. The two paths now differ on purpose.
 
-### `1b9c8ff74` — mask unused dnsmasq, disable unused isc-dhcp-server units
+### `d00971384` — mask unused dnsmasq, disable unused isc-dhcp-server units
 
 **Symptom (observed).** `systemctl is-system-running` = `degraded`, with
 `dnsmasq.service`, `isc-dhcp-server.service`, `isc-dhcp-server6.service` failed
@@ -184,7 +188,7 @@ failed. The hotspot's dnsmasq (same pid) still held `10.42.0.1:53` and
 
 - **Full installer, three runs** (`CLAWBOX_BRANCH=jetpack-7.2-orin`). Runs 1 and 2
   ended in network loss at the firewall step (power pulled). Run 3, with
-  `2a76d9341`, completed all steps: "All 27 checks healthy", llama.cpp built with
+  `1f8e690d6`, completed all steps: "All 27 checks healthy", llama.cpp built with
   CUDA (31 min), Ollama and jtop installed.
 - **Kernel capability** per-rule in a throwaway netns (table above); `modinfo`,
   `lsmod`, `/lib/modules/$(uname -r)` listing.
@@ -220,7 +224,7 @@ failed. The hotspot's dnsmasq (same pid) still held `10.42.0.1:53` and
   unaffected (the probe needs a real `iptables` in `PATH`, and the daemon step
   sees every stubbed unit as active), but that is reasoned, not run. `bun run
   lint` and `bun run build` were not run either.
-- **The snapd branch** of `f92249f7e` (see above), the pre-fix jtop failure, and
+- **The snapd branch** of `9e1439a58` (see above), the pre-fix jtop failure, and
   polkit actions beyond listing scan results.
 - **USB device mode** was not started, so NVIDIA's `dhcpd` path is shown
   unchanged, not shown working.
@@ -253,19 +257,19 @@ failed. The hotspot's dnsmasq (same pid) still held `10.42.0.1:53` and
 ## 6. JetPack-7-gated vs behaviour changes to discuss separately
 
 **Inert unless the condition holds (low-risk, gated by what they detect):**
-- `f92249f7e`: PEP 668 flag (only if `EXTERNALLY-MANAGED` exists), snapd install
+- `9e1439a58`: PEP 668 flag (only if `EXTERNALLY-MANAGED` exists), snapd install
   (only if `snap` is missing), polkit `rules.d` rule (ignored by polkit 0.105),
   platform report (informational).
-- `304d384c5` fallback: selected by a capability probe (`-m limit` → ENOENT), not
+- `ebc65ed46` fallback: selected by a capability probe (`-m limit` → ENOENT), not
   by JetPack version. On a kernel that loads ufw's rules nothing changes.
 
 **Behaviour changes upstream may want to decide on their own merits:**
-- `2a76d9341` rollback guard: applies on **every** board. It only acts after a
+- `1f8e690d6` rollback guard: applies on **every** board. It only acts after a
   failed enable, but it does change the failure path.
-- `eff62a02b` IPv6 scoping: a *policy* choice. It makes the fallback stricter than
+- `1db40d421` IPv6 scoping: a *policy* choice. It makes the fallback stricter than
   the ufw path and can refuse SSH/web UI over a global v6 address (section 2).
   Upstream may prefer unscoped v6, or scoping on both paths.
-- `1b9c8ff74` masking: applies wherever those units exist and are not running,
+- `d00971384` masking: applies wherever those units exist and are not running,
   **not only JetPack 7** (the same image packages are probably on JetPack 6.2, not
   checked). Masking `dnsmasq.service` in particular is an opinion about what a
   ClawBox owner may run on their own box. The step does leave a running unit and
@@ -316,7 +320,7 @@ Two things this check changed in the write-up: the version correction in section
 - ufw's own init script, read locally: `/usr/lib/ufw/ufw-init-functions`
   (policy set last; failures only set `error`).
 - jetson-stats' README instruction for Ubuntu 24.04 (`--break-system-packages`),
-  as quoted in the `f92249f7e` comments; not re-read.
+  as quoted in the `9e1439a58` comments; not re-read.
 - NVIDIA's `nv-l4t-usb-device-mode-runtime-start.sh`, read locally from
   `/opt/nvidia/l4t-usb-device-mode/`.
 
@@ -350,3 +354,17 @@ shipped kernel config and the namespace tests above.
 [rootfs]: https://docs.nvidia.com/jetson/archives/r39.2.1/DeveloperGuide/SD/RootFileSystem.html
 [ufwthread]: https://forums.developer.nvidia.com/t/jetpack-7-2-firewall-missing-ufw-init-error/374550
 [l4tbr0]: https://forums.developer.nvidia.com/t/dhcpd-floods-dhcprequest-via-l4tbr0/291455
+
+## 9. Rebase onto upstream `beta`
+
+- Rebased with `git rebase --onto upstream/beta 957a837`: no conflicts. Beta has
+  no commits touching `scripts/clawbox-firewall.sh`, `config/49-clawbox-updates.rules`
+  or `docs/agents/update-and-install.md`. `step_jtop_install` and
+  `step_chromium_install` in `install.sh` are byte-identical to `main`'s on beta,
+  and beta has no PEP 668 handling for jtop, no polkit `rules.d` rule and no snapd
+  step, so nothing was dropped or trimmed.
+- Beta's `README.md` still says JetPack 7.x is not supported and that the
+  installer fails on PEP 668 there. The jtop fix addresses that one failure only;
+  the README is not changed by this branch.
+- **Not re-run on beta:** the on-device validation above was done on the `main`
+  base. The beta branch was built/tested only as noted in the PR draft.
